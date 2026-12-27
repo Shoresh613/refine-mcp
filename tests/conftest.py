@@ -24,9 +24,13 @@ class Refine:
     def __init__(self, session: Client):
         self.session = session
         self.project = 0
+        self.created: list[int] = []
 
     async def raw(self, tool: str, /, **arguments):
-        return await self.session.call_tool(tool, arguments)
+        result = await self.session.call_tool(tool, arguments)
+        if tool == "create_project" and not result.is_error:
+            self.created.append(result.structured_content["project"])
+        return result
 
     async def __call__(self, tool: str, /, **arguments):
         result = await self.raw(tool, project=self.project, **arguments)
@@ -56,13 +60,15 @@ async def refine(anyio_backend, monkeypatch, tmp_path):
     monkeypatch.setenv("REFINE_MCP_DIR", str(tmp_path))
     api = RefineClient(URL)
     monkeypatch.setattr(server, "_client", api)
-    existing = set(await api.list_projects())
     async with Client(server.mcp) as session:
         r = Refine(session)
-        created = await r.raw("create_project", name="test", csv_text=CSV)
-        assert not created.is_error, created.content
-        r.project = created.structured_content["project"]
-        yield r
-        for project in set(await api.list_projects()) - existing:
-            await api.delete_project(project)
+        try:
+            created = await r.raw("create_project", name="test", csv_text=CSV)
+            assert not created.is_error, created.content
+            r.project = created.structured_content["project"]
+            yield r
+        finally:
+            # Only what this test made: the server may hold other people's projects.
+            for project in r.created:
+                await api.delete_project(project)
     await api.aclose()

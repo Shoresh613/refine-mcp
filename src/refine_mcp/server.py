@@ -22,6 +22,8 @@ from .operations import CleanAction, Filter, Replacement
 
 SAMPLE_ROWS = 2000  # rows compared to find examples of what a step changed
 EXAMPLES = 5
+MAX_TEXT = 200  # longer cell values are shortened in answers, to protect the model's context
+MAX_ANSWER = 40_000  # characters of rows in one answer
 
 INSTRUCTIONS = """\
 Clean tabular data in OpenRefine. Every change is a step in the project's history and can be undone.
@@ -105,6 +107,17 @@ def _value(cell: dict | None) -> Any:
     return {"error": cell["e"]} if "e" in cell else cell.get("v")
 
 
+def _short(value: Any) -> Any:
+    """Shorten long texts anywhere in an answer, and say how much was left out."""
+    if isinstance(value, str) and len(value) > MAX_TEXT:
+        return f"{value[:MAX_TEXT]}... [{len(value) - MAX_TEXT} more characters]"
+    if isinstance(value, dict):
+        return {k: _short(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_short(v) for v in value]
+    return value
+
+
 def _table(data: dict, columns: dict[str, int]) -> list[dict[str, Any]]:
     table = []
     for row in data["rows"]:
@@ -174,7 +187,7 @@ async def _run(project: int, operations: list[dict], preview: bool) -> dict[str,
     if not steps or (not result.get("examples") and "rows" not in result):
         if "columns" not in result:
             result["note"] = f"No change seen in the first {SAMPLE_ROWS} rows. See 'steps'."
-    return result
+    return _short(result)
 
 
 def _path(path: str) -> Path:
@@ -284,7 +297,7 @@ async def _describe(project: int) -> dict[str, Any]:
     result = {"project": project, "rows": total, "columns": summary}
     if total > len(rows):
         result["note"] = f"Column statistics cover the first {len(rows)} rows"
-    return result
+    return _short(result)
 
 
 @tool(READ)
@@ -297,13 +310,33 @@ async def describe_project(project: Project) -> dict[str, Any]:
 async def get_rows(
     project: Project,
     filters: Filters = None,
+    columns: Annotated[
+        list[str] | None, Field(description="Only show these columns. Default: all.")
+    ] = None,
     start: Annotated[int, Field(ge=0)] = 0,
     limit: Annotated[int, Field(ge=1, le=200)] = 20,
+    full_text: Annotated[
+        bool, Field(description="Show long cell values in full instead of shortened")
+    ] = False,
 ) -> dict[str, Any]:
-    """Read rows, optionally only those matching filters."""
-    columns = await _check(project, [], filters)
+    """Read rows, optionally only those matching filters. Long cell values are shortened."""
+    known = await _check(project, columns or [], filters)
+    shown = {c: known[c] for c in columns} if columns else known
     data = await client().rows(project, ops.engine(filters), start, limit)
-    return {"matching": data["filtered"], "total": data["total"], "rows": _table(data, columns)}
+    rows: list[dict[str, Any]] = []
+    size = 0
+    result: dict[str, Any] = {"matching": data["filtered"], "total": data["total"], "rows": rows}
+    for raw, row in zip(data["rows"], _table(data, shown), strict=True):
+        row = row if full_text else _short(row)
+        size += len(json.dumps(row, ensure_ascii=False))
+        if rows and size > MAX_ANSWER:
+            result["note"] = (
+                f"Stopped after {len(rows)} rows because the answer got long. "
+                f"Continue with start={raw['k']}, or choose fewer columns."
+            )
+            break
+        rows.append(row)
+    return result
 
 
 # Finding problems
@@ -339,8 +372,18 @@ async def value_counts(
     return {
         "distinct": len(top),
         "blank": blank,
-        "values": [{"value": v, "count": c} for v, c in top[:limit]],
+        "values": [{"value": _short(v), "count": c} for v, c in top[:limit]],
     }
+
+
+def _without_subsets(clusters: list[list[dict]]) -> list[list[dict]]:
+    """Drop clusters contained in a larger one, which edit_distance returns many of."""
+    kept: list[tuple[set, list[dict]]] = []
+    for cluster in sorted(clusters, key=len, reverse=True):
+        values = {v["v"] for v in cluster}
+        if not any(values <= other for other, _ in kept):
+            kept.append((values, cluster))
+    return [cluster for _, cluster in kept]
 
 
 CLUSTERERS: dict[str, dict[str, Any]] = {
@@ -374,10 +417,12 @@ async def find_clusters(
     """
     await _check(project, [column])
     config = {**CLUSTERERS[method], "column": column}
-    found = await client().clusters(project, ops.engine(), config)
+    found = _without_subsets(await client().clusters(project, ops.engine(), config))
     return {
         "clusters_found": len(found),
-        "clusters": [[{"value": v["v"], "count": v["c"]} for v in c] for c in found[:limit]],
+        "clusters": [
+            [{"value": _short(v["v"]), "count": v["c"]} for v in c] for c in found[:limit]
+        ],
     }
 
 
@@ -680,7 +725,14 @@ async def export_data(
     with file.open("xb") as f:
         f.write(content)
     result = {"path": str(file), "bytes": len(content)}
-    return result | {"separator": separator} if separator else result
+    if separator:
+        result["separator"] = separator
+    if fmt in ("csv", "tsv"):
+        result["note"] = (
+            "OpenRefine 3.10.1 drops spaces and line breaks at the start and end of every cell in "
+            ".csv and .tsv files, also in columns nobody edited. Tell the user."
+        )
+    return result
 
 
 def main() -> None:

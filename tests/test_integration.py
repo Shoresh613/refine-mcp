@@ -60,6 +60,36 @@ async def test_bad_regex_is_an_error_and_changes_nothing(refine):
     assert (await refine("get_history"))["done"] == []
 
 
+async def test_long_values_are_shortened_unless_asked_for(refine, tmp_path):
+    long = "x" * 5000
+    (tmp_path / "long.csv").write_text("id,text\n" + "".join(f"{i},{long}{i}\n" for i in range(60)))
+    made = await refine.raw("create_project", name="long", path="long.csv")
+    assert len(made.content[0].text) < 5000
+    refine.project = made.structured_content["project"]
+    row = (await refine("get_rows", limit=1))["rows"][0]
+    assert row["text"].endswith("... [4801 more characters]")
+    assert (await refine("get_rows", limit=1, columns=["id"]))["rows"] == [{"row": 0, "id": "0"}]
+
+    seen, start = [], 0
+    while len(seen) < 60:
+        part = await refine("get_rows", limit=200, start=start, full_text=True)
+        seen += [r["text"] for r in part["rows"]]
+        assert ("note" in part) == (len(seen) < 60)
+        start = len(seen)
+    assert seen == [f"{long}{i}" for i in range(60)]
+    result = await refine("clean_text", column="text", action="uppercase")
+    assert len(str(result)) < 5000
+
+
+async def test_clusters_inside_larger_clusters_are_left_out(refine):
+    names = ["Chicago", "CHICAGO", "CChicago", "Chicagoo", "Chcago", "Boston"]
+    made = await refine.raw("create_project", name="c", csv_text="city\n" + "\n".join(names) + "\n")
+    refine.project = made.structured_content["project"]
+    found = await refine("find_clusters", column="city", method="edit_distance")
+    sets = [{v["value"] for v in c} for c in found["clusters"]]
+    assert sets and not any(a <= b for a in sets for b in sets if a is not b)
+
+
 async def test_find_and_merge_clusters(refine):
     found = await refine("find_clusters", column="city")
     values = {v["value"] for v in found["clusters"][0]}
