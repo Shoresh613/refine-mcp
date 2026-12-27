@@ -82,6 +82,8 @@ the city column, and export the result as customers-clean.csv."*
   takes time.
 - **Feedback.** Every edit returns what OpenRefine did, with up to five before/after examples from
   the first 2,000 rows.
+- **Export.** CSV files keep the separator of the imported file unless you ask for another. For
+  Excel, `.xlsx` is the safest choice.
 - **Recipes.** `export_recipe` returns the steps as OpenRefine JSON. Replay them on next month's file
   with `apply_recipe`, or in OpenRefine itself.
 

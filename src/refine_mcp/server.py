@@ -660,17 +660,27 @@ async def export_data(
     path: Annotated[
         str, Field(description="New file in the allowed folder, ending in .csv, .tsv or .xlsx")
     ],
+    separator: Annotated[
+        Literal[",", ";", "|"] | None,
+        Field(description="For .csv only. Default: the same as in the imported file."),
+    ] = None,
 ) -> dict[str, Any]:
     """Write the cleaned data to a new file. Existing files are never overwritten."""
     file = _path(path)
     fmt = file.suffix.lower().lstrip(".")
     if fmt not in ("csv", "tsv", "xlsx"):
         raise ValueError("The file name must end in .csv, .tsv or .xlsx")
+    if separator and fmt != "csv":
+        raise ValueError("separator can only be chosen for .csv files")
     await _columns(project)  # a clear error for an unknown project
-    content = await client().export(project, fmt)
+    if fmt == "csv" and separator is None:
+        source = await client().source_separator(project)
+        separator = source if source in (",", ";", "|") else ","
+    content = await client().export(project, fmt, separator)
     with file.open("xb") as f:
         f.write(content)
-    return {"path": str(file), "bytes": len(content)}
+    result = {"path": str(file), "bytes": len(content)}
+    return result | {"separator": separator} if separator else result
 
 
 def main() -> None:

@@ -146,11 +146,20 @@ class RefineClient:
         )
         return data["results"]
 
-    async def export(self, project: int, fmt: str) -> bytes:
+    async def source_separator(self, project: int) -> str | None:
+        """The column separator of the file the project was created from, if it had one."""
+        metadata = await self.get("get-project-metadata", project=project)
+        sources = metadata.get("importOptionMetadata") or [{}]
+        return sources[0].get("separator")
+
+    async def export(self, project: int, fmt: str, separator: str | None = None) -> bytes:
+        data = {"project": project, "format": fmt, "csrf_token": await self._token()}
+        if separator:
+            data["options"] = json.dumps({"separator": separator})
         response = await self._send(
             "POST",
             f"export-rows/export.{fmt}",
-            data={"project": project, "format": fmt, "csrf_token": await self._token()},
+            data=data,
         )
         return response.content
 

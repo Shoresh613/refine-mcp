@@ -208,6 +208,20 @@ async def test_export_files(refine, tmp_path):
     assert "outside" in await refine.fails("export_data", path="/tmp/x.csv")
 
 
+async def test_csv_export_follows_the_imported_separator(refine, tmp_path):
+    original = 'id;pris;taggar\n1;1,5;"a;b"\n'
+    (tmp_path / "sv.csv").write_text(original)
+    made = await refine.raw("create_project", name="sv", path="sv.csv")
+    refine.project = made.structured_content["project"]
+    assert (await refine("export_data", path="same.csv"))["separator"] == ";"
+    assert (tmp_path / "same.csv").read_text() == original
+    await refine("export_data", path="comma.csv", separator=",")
+    assert (tmp_path / "comma.csv").read_text() == 'id,pris,taggar\n1,"1,5",a;b\n'
+    await refine("export_data", path="tabs.tsv")
+    assert (tmp_path / "tabs.tsv").read_text() == "id\tpris\ttaggar\n1\t1,5\ta;b\n"
+    assert "only be chosen" in await refine.fails("export_data", path="x.xlsx", separator=";")
+
+
 async def test_import_files(refine, tmp_path):
     await refine("export_data", path="in.xlsx")
     made = await refine.raw("create_project", name="x", path="in.xlsx")
