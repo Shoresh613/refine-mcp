@@ -1,5 +1,7 @@
 """Every tool, called over MCP against a real OpenRefine."""
 
+import csv
+
 import pytest
 
 pytestmark = [pytest.mark.integration, pytest.mark.anyio]
@@ -250,6 +252,20 @@ async def test_csv_export_follows_the_imported_separator(refine, tmp_path):
     await refine("export_data", path="tabs.tsv")
     assert (tmp_path / "tabs.tsv").read_text() == "id\tpris\ttaggar\n1\t1,5\ta;b\n"
     assert "only be chosen" in await refine.fails("export_data", path="x.xlsx", separator=";")
+
+
+async def test_export_keeps_spaces_and_line_breaks_at_cell_edges(refine, tmp_path):
+    data = 'id,note\n1,"  padded text  "\n2,"line one\nline two"\n'
+    (tmp_path / "padded.csv").write_text(data)
+    made = await refine.raw("create_project", name="padded", path="padded.csv")
+    assert not made.is_error, made.content
+    refine.project = made.structured_content["project"]
+    await refine("export_data", path="out.csv")
+    await refine("export_data", path="out.tsv")
+    expected = [["id", "note"], ["1", "  padded text  "], ["2", "line one\nline two"]]
+    for name, delimiter in (("out.csv", ","), ("out.tsv", "\t")):
+        with open(tmp_path / name, newline="", encoding="utf-8") as f:
+            assert list(csv.reader(f, delimiter=delimiter)) == expected
 
 
 async def test_import_files(refine, tmp_path):

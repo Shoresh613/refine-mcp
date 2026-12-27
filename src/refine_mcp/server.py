@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import csv
 import functools
+import io
 import json
 import logging
 import os
@@ -127,6 +129,38 @@ def _table(data: dict, columns: dict[str, int]) -> list[dict[str, Any]]:
             record[name] = _value(cells[index]) if index < len(cells) else None
         table.append(record)
     return table
+
+
+def _cell_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, dict):
+        return str(value.get("error", ""))
+    return value if isinstance(value, str) else str(value)
+
+
+async def _table_file(project: int, columns: dict[str, int], delimiter: str) -> bytes:
+    """Write CSV or TSV ourselves: OpenRefine 3.10.1 trims spaces at cell edges in these files."""
+    ordered = sorted(columns.items(), key=lambda item: item[1])
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, delimiter=delimiter, lineterminator="\n")
+    writer.writerow([name for name, _ in ordered])
+    page_size, start = 5000, 0
+    while True:
+        data = await client().rows(project, ops.engine(), start, page_size)
+        rows = data["rows"]
+        for row in rows:
+            cells = row["cells"]
+            writer.writerow(
+                [
+                    _cell_text(_value(cells[index]) if index < len(cells) else None)
+                    for _, index in ordered
+                ]
+            )
+        if len(rows) < page_size:
+            break
+        start = rows[-1]["k"] + 1
+    return buffer.getvalue().encode("utf-8")
 
 
 async def _snapshot(project: int) -> tuple[dict[str, int], list[dict], int]:
@@ -717,21 +751,19 @@ async def export_data(
         raise ValueError("The file name must end in .csv, .tsv or .xlsx")
     if separator and fmt != "csv":
         raise ValueError("separator can only be chosen for .csv files")
-    await _columns(project)  # a clear error for an unknown project
+    columns = await _columns(project)  # a clear error for an unknown project
     if fmt == "csv" and separator is None:
         source = await client().source_separator(project)
         separator = source if source in (",", ";", "|") else ","
-    content = await client().export(project, fmt, separator)
+    if fmt == "xlsx":
+        content = await client().export(project, fmt, separator)
+    else:
+        content = await _table_file(project, columns, separator or "\t")
     with file.open("xb") as f:
         f.write(content)
     result = {"path": str(file), "bytes": len(content)}
     if separator:
         result["separator"] = separator
-    if fmt in ("csv", "tsv"):
-        result["note"] = (
-            "OpenRefine 3.10.1 drops spaces and line breaks at the start and end of every cell in "
-            ".csv and .tsv files, also in columns nobody edited. Tell the user."
-        )
     return result
 
 

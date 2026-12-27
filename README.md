@@ -84,8 +84,9 @@ the city column, and export the result as customers-clean.csv."*
   the first 2,000 rows.
 - **Short answers.** Long cell values are shortened so that they do not fill the model's context.
   `get_rows` can show them in full, or only some columns.
-- **Export.** CSV files keep the separator of the imported file unless you ask for another. For
-  Excel, `.xlsx` is the safest choice.
+- **Export.** CSV files keep the separator of the imported file unless you ask for another. CSV and
+  TSV are written by the server itself, so spaces and line breaks at cell edges are kept (OpenRefine
+  3.10.1's own exporter removes them, [issue 7770](https://github.com/OpenRefine/OpenRefine/issues/7770)).
 - **Recipes.** `export_recipe` returns the steps as OpenRefine JSON. Replay them on next month's file
   with `apply_recipe`, or in OpenRefine itself.
 
@@ -101,12 +102,6 @@ the city column, and export the result as customers-clean.csv."*
 - There is no tool for deleting projects. Do that in OpenRefine.
 
 Cell contents are sent to the model you use. Keep that in mind with personal data.
-
-## Known issue
-
-OpenRefine 3.10.1 removes spaces and line breaks at the start and end of cells when it writes CSV and
-TSV ([issue 7770](https://github.com/OpenRefine/OpenRefine/issues/7770)). The project itself is not
-affected.
 
 ## Not supported yet
 
