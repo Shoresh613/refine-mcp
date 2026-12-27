@@ -1,0 +1,225 @@
+"""Every tool, called over MCP against a real OpenRefine."""
+
+import pytest
+
+pytestmark = [pytest.mark.integration, pytest.mark.anyio]
+
+
+async def test_import_keeps_text_and_describes_columns(refine):
+    info = await refine("describe_project")
+    assert info["rows"] == 5
+    columns = {c["name"]: c for c in info["columns"]}
+    assert columns["id"]["samples"][0] == "007"
+    assert columns["id"]["types"] == ["str"]
+    assert columns["name"]["blank"] == 2
+    listed = await refine.raw("list_projects")
+    assert any(p["project"] == refine.project for p in listed.structured_content["result"])
+
+
+@pytest.mark.parametrize(
+    ("condition", "expected"),
+    [
+        ({"column": "city", "condition": "equals", "value": "Göteborg"}, 2),
+        ({"column": "city", "condition": "equals", "value": "Göteborg", "negate": True}, 3),
+        ({"column": "name", "condition": "equals", "value": 'Grace "G" Hopper'}, 1),
+        ({"column": "name", "condition": "is_blank"}, 2),
+        ({"column": "name", "condition": "is_blank", "negate": True}, 3),
+        ({"column": "city", "condition": "contains", "value": "BORG"}, 3),
+        ({"column": "city", "condition": "matches_regex", "value": "^L.nd$"}, 2),
+        ({"column": "amount", "condition": "greater_than", "value": 15}, 3),
+        ({"column": "amount", "condition": "greater_than", "value": 15, "negate": True}, 1),
+        ({"column": "amount", "condition": "less_than", "value": 15}, 1),
+    ],
+)
+async def test_filters(refine, condition, expected):
+    assert (await refine("get_rows", filters=[condition]))["matching"] == expected
+
+
+async def test_numeric_and_equals_filters_work_on_number_cells(refine):
+    await refine("clean_text", column="amount", action="to_number")
+    assert await refine.column("amount") == [10, 20, "x", 40, 40]
+    big = [{"column": "amount", "condition": "greater_than", "value": 15}]
+    same = [{"column": "amount", "condition": "equals", "value": "40"}]
+    assert (await refine("get_rows", filters=big))["matching"] == 3
+    assert (await refine("get_rows", filters=same))["matching"] == 2
+
+
+async def test_misspelled_filter_column_is_an_error_not_every_row(refine):
+    bad = [{"column": "citty", "condition": "equals", "value": "Lund"}]
+    for tool in ("get_rows", "remove_rows"):
+        message = await refine.fails(tool, filters=bad)
+        assert "No column 'citty'" in message and "city" in message
+    assert (await refine("get_rows"))["total"] == 5
+
+
+async def test_bad_regex_is_an_error_and_changes_nothing(refine):
+    bad = [{"column": "city", "condition": "matches_regex", "value": "("}]
+    await refine.fails("get_rows", filters=bad)
+    await refine.fails("remove_rows", filters=bad)
+    await refine.fails("replace_text", column="city", find="(", replace_with="", regex=True)
+    assert (await refine("get_history"))["done"] == []
+
+
+async def test_find_and_merge_clusters(refine):
+    found = await refine("find_clusters", column="city")
+    values = {v["value"] for v in found["clusters"][0]}
+    assert values == {"Göteborg", "goteborg "}
+    result = await refine(
+        "replace_values",
+        column="city",
+        replacements=[{"from_values": ["goteborg "], "to_value": "Göteborg"}],
+    )
+    assert result["examples"] == [{"row": 1, "city": {"before": "goteborg ", "after": "Göteborg"}}]
+    counts = await refine("value_counts", column="city")
+    assert counts["values"] == [
+        {"value": "Göteborg", "count": 3},
+        {"value": "Lund", "count": 2},
+    ]
+
+
+async def test_same_value_in_two_replacements_is_refused(refine):
+    twice = [{"from_values": ["Lund"], "to_value": v} for v in ("A", "B")]
+    assert "twice" in await refine.fails("replace_values", column="city", replacements=twice)
+
+
+async def test_preview_shows_the_change_without_making_it(refine):
+    before = await refine("get_rows")
+    result = await refine("clean_text", column="city", action="uppercase", preview=True)
+    assert "unchanged" in result["status"]
+    assert result["examples"][0]["city"]["after"] == "GÖTEBORG"
+    assert await refine("get_rows") == before
+    assert (await refine("get_history"))["done"] == []
+    listed = (await refine.raw("list_projects")).structured_content["result"]
+    assert not [p for p in listed if "preview" in p["name"]], "the copy must be deleted"
+
+
+async def test_failed_preview_also_deletes_its_copy(refine):
+    await refine.fails(
+        "transform_with_expression", column="city", expression="value.nope((", preview=True
+    )
+    listed = (await refine.raw("list_projects")).structured_content["result"]
+    assert not [p for p in listed if "preview" in p["name"]]
+
+
+async def test_text_tools(refine):
+    await refine("clean_text", column="name", action="collapse_whitespace")
+    await refine("replace_text", column="name", find='"G" ', replace_with="")
+    await refine("replace_text", column="name", find="^A(d|l)", replace_with="E$1", regex=True)
+    names = await refine.column("name")
+    assert names == ["Eda Lovelace", "Elan Turing", "Grace Hopper", None, None]
+
+
+async def test_filtered_change_leaves_other_rows(refine):
+    only = [{"column": "id", "condition": "equals", "value": "2"}]
+    await refine("clean_text", column="name", action="uppercase", filters=only)
+    assert (await refine.column("name"))[:2] == ["Ada  Lovelace", "ALAN TURING"]
+
+
+async def test_columns(refine):
+    await refine(
+        "add_column", new_column="label", based_on="id", expression="value + cells['city'].value"
+    )
+    await refine("rename_column", column="label", new_name="key")
+    info = await refine("describe_project")
+    assert [c["name"] for c in info["columns"]] == ["id", "key", "name", "city", "amount", "tags"]
+    assert (await refine.column("key"))[0] == "007Göteborg"
+    result = await refine("remove_columns", columns=["key", "tags"])
+    assert result["columns"]["after"] == ["id", "name", "city", "amount"]
+
+
+async def test_split_column_with_names(refine):
+    wrong = await refine.fails("split_column", column="tags", separator=";", new_names=["t1", "t2"])
+    assert "gives 3 columns" in wrong
+    assert (await refine("get_history"))["done"] == []
+    await refine("split_column", column="tags", separator=";", new_names=["t1", "t2", "t3"])
+    row = (await refine("get_rows"))["rows"][3]
+    assert (row["t1"], row["t2"], row["t3"]) == ("d", "e", "f")
+
+
+async def test_split_cells_into_rows_does_not_leak_between_rows(refine):
+    result = await refine("split_cells_into_rows", column="tags", separator=";")
+    assert result["rows"] == {"before": 5, "after": 10}
+    rows = (await refine("get_rows"))["rows"]
+    assert [r["tags"] for r in rows] == ["a", "b", "c", None, "d", "e", "f", "d", "e", "f"]
+    assert [r["id"] for r in rows] == ["007", "007", "2", "3", "4", "4", "4", "4", "4", "4"]
+    # The names were blank from the start and must not be filled from the row above.
+    assert [r["name"] for r in rows][4:] == [None] * 6
+    assert set(rows[0]) == {"row", "id", "name", "city", "amount", "tags"}
+
+
+async def test_split_first_column_into_rows(refine):
+    await refine("transform_with_expression", column="id", expression="value + ';z'")
+    await refine("split_cells_into_rows", column="id", separator=";")
+    assert (await refine.column("id"))[:4] == ["007", "z", "2", "z"]
+    assert (await refine.column("city"))[:2] == ["Göteborg", "Göteborg"]
+
+
+async def test_fill_down(refine):
+    await refine("fill_down", column="name")
+    assert (await refine.column("name"))[2:] == ['Grace "G" Hopper'] * 3
+
+
+async def test_remove_rows_and_duplicates(refine):
+    assert (await refine("remove_duplicate_rows"))["rows"] == {"before": 5, "after": 4}
+    assert "pass columns" in (await refine("remove_duplicate_rows"))["note"]
+    blank = [{"column": "name", "condition": "is_blank"}]
+    assert (await refine("remove_rows", filters=blank))["rows"] == {"before": 4, "after": 3}
+    await refine("remove_duplicate_rows", columns=["city"])
+    assert await refine.column("id") == ["007", "2"]
+
+
+async def test_undo_and_redo(refine):
+    original = await refine("get_rows")
+    await refine("clean_text", column="city", action="uppercase")
+    await refine("clean_text", column="city", action="trim")
+    changed = await refine("get_rows")
+    assert len((await refine("undo", steps=2))["undone"]) == 2
+    assert await refine("get_rows") == original
+    assert len((await refine("redo", steps=2))["done"]) == 2
+    assert await refine("get_rows") == changed
+    assert "Only 2 steps" in await refine.fails("undo", steps=3)
+
+
+async def test_recipe_replays_on_another_project(refine):
+    await refine("clean_text", column="city", action="trim")
+    await refine("split_cells_into_rows", column="tags", separator=";")
+    expected = await refine("get_rows")
+    recipe = await refine("export_recipe")
+    assert "not_replayable" not in recipe
+    await refine("undo", steps=len((await refine("get_history"))["done"]))
+    await refine("apply_recipe", operations=recipe["operations"])
+    assert await refine("get_rows") == expected
+
+
+async def test_code_in_recipes_and_expressions_is_refused(refine):
+    code = "jython:import os; return os.getcwd()"
+    assert "GREL" in await refine.fails("transform_with_expression", column="city", expression=code)
+    step = {"op": "core/text-transform", "columnName": "city", "expression": code}
+    assert "GREL" in await refine.fails("apply_recipe", operations=[step])
+
+
+async def test_export_files(refine, tmp_path):
+    for name in ("out.csv", "out.tsv", "out.xlsx"):
+        await refine("export_data", path=name)
+    assert (tmp_path / "out.csv").read_text().startswith("id,name,city,amount,tags\n007,")
+    assert (tmp_path / "out.xlsx").read_bytes().startswith(b"PK")
+    await refine.fails("export_data", path="out.csv")
+    assert "outside" in await refine.fails("export_data", path="../out.csv")
+    assert "outside" in await refine.fails("export_data", path="/tmp/x.csv")
+
+
+async def test_import_files(refine, tmp_path):
+    await refine("export_data", path="in.xlsx")
+    made = await refine.raw("create_project", name="x", path="in.xlsx")
+    assert not made.is_error, made.content
+    assert made.structured_content["rows"] == 5
+    (tmp_path / "sv.csv").write_bytes("namn;pris\nÅsa;1,5\n".encode("latin-1"))
+    made = await refine.raw("create_project", name="sv", path="sv.csv", encoding="ISO-8859-1")
+    samples = {c["name"]: c["samples"] for c in made.structured_content["columns"]}
+    assert samples == {"namn": ["Åsa"], "pris": ["1,5"]}
+    refused = await refine.raw("create_project", name="x", path="../secret.csv")
+    assert refused.is_error and "outside" in refused.content[0].text
+
+
+async def test_unknown_project_is_a_readable_error(refine):
+    assert "project" in (await refine.fails("get_rows", project=1)).lower()

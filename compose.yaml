@@ -1,0 +1,5 @@
+services:
+  openrefine:
+    build: docker
+    image: refine-mcp-openrefine:3.10.1
+    ports: ["127.0.0.1:${OPENREFINE_PORT:-3333}:3333"]
