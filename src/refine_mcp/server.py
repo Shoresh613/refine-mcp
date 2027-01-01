@@ -8,6 +8,7 @@ import io
 import json
 import logging
 import os
+import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -653,6 +654,22 @@ async def replace_values(
     return await _run(project, [step], preview, report)
 
 
+# At most MAX_TEXT characters, or the answer would shorten it.
+TO_DATE_WARNING = (
+    "toDate() guesses day or month first per cell, turns 30 Feb into 2 Mar and ignores time zones. "
+    "Check the examples, or undo and use clean_text with to_date first."
+)
+
+
+async def _run_expression(
+    project: int, step: dict[str, Any], expression: str, preview: bool
+) -> dict[str, Any]:
+    async def report(_: int) -> dict[str, Any]:
+        return {"warning": TO_DATE_WARNING} if re.search(r"\btoDate\s*\(", expression) else {}
+
+    return await _run(project, [step], preview, report)
+
+
 @tool(EDIT)
 async def transform_with_expression(
     project: Project,
@@ -665,10 +682,12 @@ async def transform_with_expression(
 ) -> dict[str, Any]:
     """Transform a column with a GREL expression, when no simpler tool fits.
 
-    Cells where the expression fails keep their value.
+    Cells where the expression fails keep their value. To work with dates, first convert the column
+    with clean_text and to_date, which is stricter than GREL's toDate().
     """
     await _check(project, [column], filters)
-    return await _run(project, [ops.text_transform(column, expression, filters)], preview)
+    step = ops.text_transform(column, expression, filters)
+    return await _run_expression(project, step, expression, preview)
 
 
 @tool(EDIT)
@@ -686,11 +705,15 @@ async def add_column(
     filters: Filters = None,
     preview: Preview = False,
 ) -> dict[str, Any]:
-    """Add a column computed from others, next to the one it is based on."""
+    """Add a column computed from others, next to the one it is based on.
+
+    To work with dates, first convert the column with clean_text and to_date, which is stricter than
+    GREL's toDate().
+    """
     known = await _check(project, [based_on], filters)
     position = list(known).index(based_on) + 1
     step = ops.add_column(based_on, new_column, expression, position, filters)
-    return await _run(project, [step], preview)
+    return await _run_expression(project, step, expression, preview)
 
 
 @tool(EDIT)

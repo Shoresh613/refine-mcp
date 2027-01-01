@@ -395,3 +395,28 @@ async def test_wrong_encoding_is_an_error_that_suggests_another(refine, tmp_path
     assert [c["name"] for c in made.structured_content["columns"]] == ["a", "b"]
     failed = await refine.raw("create_project", name="u", path="u16.csv", encoding="nope")
     assert failed.is_error and "Unknown encoding" in failed.content[0].text
+
+
+async def test_own_expressions_with_to_date_are_warned_about(refine):
+    await make(refine, ["30/02/2026"])
+    add = {"new_column": "d", "based_on": "v", "preview": True}
+    for expression in ("value.toDate()", "toDate (value, 'dd/MM/yyyy')"):
+        changed = await refine(
+            "transform_with_expression", column="v", expression=expression, preview=True
+        )
+        added = await refine("add_column", expression=expression, **add)
+        assert changed["warning"] == added["warning"] == server.TO_DATE_WARNING
+
+
+async def test_working_with_converted_dates_gives_no_warning(refine):
+    await make(refine, ["31/12/2026"])
+    converted = await refine("clean_text", column="v", action="to_date")
+    year = "value.datePart('year')"
+    added = await refine("add_column", new_column="year", based_on="v", expression=year)
+    assert "warning" not in converted and "warning" not in added
+    assert await refine.column("year") == [2026]
+    recipe = (await refine("export_recipe"))["operations"]
+    await make(refine, ["30/11/2026"])
+    replayed = await refine("apply_recipe", operations=recipe)
+    assert "warning" not in replayed
+    assert await refine.column("year") == [2026]
