@@ -142,15 +142,16 @@ def _cell_text(value: Any) -> str:
         return ""
     if isinstance(value, dict):
         return str(value.get("error", ""))
+    if isinstance(value, bool):
+        return "true" if value else "false"  # as OpenRefine writes them
     return value if isinstance(value, str) else str(value)
 
 
 async def _table_file(project: int, columns: dict[str, int], delimiter: str) -> bytes:
     """Write CSV or TSV ourselves: OpenRefine 3.10.1 trims spaces at cell edges in these files."""
-    ordered = sorted(columns.items(), key=lambda item: item[1])
     buffer = io.StringIO()
     writer = csv.writer(buffer, delimiter=delimiter, lineterminator="\n")
-    writer.writerow([name for name, _ in ordered])
+    writer.writerow(columns)  # in project order, which differs from the order of cell indexes
     page_size, start = 5000, 0
     while True:
         data = await client().rows(project, ops.engine(), start, page_size)
@@ -160,7 +161,7 @@ async def _table_file(project: int, columns: dict[str, int], delimiter: str) -> 
             writer.writerow(
                 [
                     _cell_text(_value(cells[index]) if index < len(cells) else None)
-                    for _, index in ordered
+                    for index in columns.values()
                 ]
             )
         if len(rows) < page_size:

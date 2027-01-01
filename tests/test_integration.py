@@ -4,6 +4,8 @@ import csv
 
 import pytest
 
+from refine_mcp import server
+
 pytestmark = [pytest.mark.integration, pytest.mark.anyio]
 
 
@@ -266,6 +268,21 @@ async def test_export_keeps_spaces_and_line_breaks_at_cell_edges(refine, tmp_pat
     for name, delimiter in (("out.csv", ","), ("out.tsv", "\t")):
         with open(tmp_path / name, newline="", encoding="utf-8") as f:
             assert list(csv.reader(f, delimiter=delimiter)) == expected
+
+
+async def test_csv_export_keeps_the_projects_column_order(refine, tmp_path):
+    csv_text = 'id,place,amount\n1,"Lund, Sweden",10\n'
+    made = await refine.raw("create_project", name="order", csv_text=csv_text)
+    refine.project = made.structured_content["project"]
+    await refine("split_column", column="place", separator=", ", new_names=["city", "country"])
+    await refine("clean_text", column="amount", action="to_number")
+    await refine(
+        "add_column", new_column="big", based_on="id", expression="cells['amount'].value > 5"
+    )
+    await refine("export_data", path="order.csv")
+    expected = "id,big,city,country,amount\n1,true,Lund,Sweden,10\n"
+    assert (tmp_path / "order.csv").read_text() == expected
+    assert (await server.client().export(refine.project, "csv")).decode() == expected
 
 
 async def test_import_files(refine, tmp_path):
