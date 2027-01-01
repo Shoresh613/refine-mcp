@@ -62,8 +62,14 @@ Preview = Annotated[
     bool, Field(description="true: show the effect on a temporary copy, change nothing")
 ]
 
-READ = ToolAnnotations(read_only_hint=True, open_world_hint=False)
-EDIT = ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=False)
+READ = ToolAnnotations(
+    read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False
+)
+# Not destructive, since edits can be undone and files are never overwritten. Not idempotent, since
+# repeating an edit can add another step to the history even when the data stays the same.
+EDIT = ToolAnnotations(
+    read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False
+)
 
 
 def tool(annotations: ToolAnnotations) -> Callable:
