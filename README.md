@@ -11,6 +11,11 @@ an agent to work: you can open the project in your browser, see exactly what was
 back. This server gives the agent specific tools such as `replace_values` and `split_column`, so it
 does not have to write OpenRefine's operation JSON itself.
 
+![A customer list before and after cleaning. Seven rows with stray spaces, different spellings of Göteborg and Malmö, and duplicates become five clean rows with separate city and country columns. Below, the seven steps OpenRefine recorded.](https://raw.githubusercontent.com/Shoresh613/refine-mcp/main/docs/demo.png)
+
+*A small made-up file, cleaned with five calls to this server's editing tools. The dots mark stray
+spaces. The step descriptions are OpenRefine's own.*
+
 > Early version. Tested with OpenRefine 3.10.1 on Linux. Not affiliated with the OpenRefine project.
 
 ## Does it help?
