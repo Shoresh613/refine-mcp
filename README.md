@@ -1,5 +1,8 @@
 # refine-mcp
 
+[![CI](https://github.com/Shoresh613/refine-mcp/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Shoresh613/refine-mcp/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/refine-mcp)](https://pypi.org/project/refine-mcp/)
+
 An [MCP](https://modelcontextprotocol.io) server that lets AI agents clean data in
 [OpenRefine](https://openrefine.org), through steps you can preview, inspect and undo.
 
