@@ -38,23 +38,29 @@ of 18 is too small a difference to be sure of. The clearer gain is fewer failed 
 
 This is one model and six tasks written by the author of the server. The one typed failure led to a
 better hint in `remove_duplicate_rows`, added after these runs. Every run is in
-[bench/results](bench/results).
+[bench/results](https://github.com/Shoresh613/refine-mcp/tree/main/bench/results).
 
 ## Install
 
-You need [uv](https://docs.astral.sh/uv/) and a running OpenRefine. The package is not on PyPI yet,
-so run it from a clone:
+You need [uv](https://docs.astral.sh/uv/) and a running OpenRefine. Add this to your MCP client's
+configuration:
 
 ```json
 {
   "mcpServers": {
     "openrefine": {
-      "command": "uv",
-      "args": ["--directory", "/path/to/refine-mcp", "run", "refine-mcp"],
+      "command": "uvx",
+      "args": ["refine-mcp"],
       "env": { "REFINE_MCP_DIR": "/path/to/your/data" }
     }
   }
 }
+```
+
+In Claude Code:
+
+```sh
+claude mcp add openrefine -e REFINE_MCP_DIR=/path/to/your/data -- uvx refine-mcp
 ```
 
 | Variable | Default | Meaning |
