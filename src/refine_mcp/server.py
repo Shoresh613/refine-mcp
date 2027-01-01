@@ -8,7 +8,7 @@ import io
 import json
 import logging
 import os
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -20,10 +20,11 @@ from pydantic import Field
 from . import __version__
 from . import operations as ops
 from .client import RefineClient, RefineError
-from .operations import CleanAction, Filter, Replacement
+from .operations import CleanAction, DateOrder, Filter, Replacement
 
 SAMPLE_ROWS = 2000  # rows compared to find examples of what a step changed
 EXAMPLES = 5
+PAGE = 5000  # rows per request when a whole column or table is read
 MAX_TEXT = 200  # longer cell values are shortened in answers, to protect the model's context
 MAX_ANSWER = 40_000  # characters of rows in one answer
 
@@ -107,6 +108,19 @@ async def _check(project: int, columns: list[str], filters: list[Filter] | None 
         if name not in known:
             raise ValueError(f"No column '{name}'. The columns are: {', '.join(known)}")
     return known
+
+
+async def _cells(
+    project: int, column: str, filters: list[Filter] | None = None
+) -> AsyncIterator[tuple[int, dict | None]]:
+    """Row number and raw cell for every matching row of a column."""
+    index = (await _columns(project))[column]
+    engine, start = ops.engine(filters), 0
+    while start is not None:
+        data = await client().rows(project, engine, start, PAGE)
+        for row in data["rows"]:
+            yield row["i"], row["cells"][index] if index < len(row["cells"]) else None
+        start = data.get("nextPageStart")
 
 
 def _value(cell: dict | None) -> Any:
@@ -205,29 +219,77 @@ def _compare(before: tuple, after: tuple) -> dict[str, Any]:
     return result
 
 
-async def _run(project: int, operations: list[dict], preview: bool) -> dict[str, Any]:
-    """Apply steps to the project, or to a copy that is deleted afterwards."""
+async def _later_examples(old: int, new: int) -> list[dict]:
+    """Compare two versions of a project below the sampled rows, until there are examples."""
+    old_columns, new_columns = await _columns(old), await _columns(new)
+    examples: list[dict] = []
+    start = SAMPLE_ROWS
+    while len(examples) < EXAMPLES:
+        before = await client().rows(old, start=start, limit=PAGE)
+        after = await client().rows(new, start=start, limit=PAGE)
+        if not after["rows"]:
+            break
+        examples += _compare(
+            (old_columns, _table(before, old_columns), before["total"]),
+            (new_columns, _table(after, new_columns), after["total"]),
+        ).get("examples", [])
+        start += PAGE
+    return examples[:EXAMPLES]
+
+
+async def _examples_after_apply(project: int, last_step: int) -> list[dict]:
+    """The project itself is already changed, so compare it with a copy that is rolled back."""
+    api = client()
+    copy = await api.clone_project(project, f"refine-mcp comparison of {project}")
+    try:
+        await api.go_to(copy, last_step)
+        return await _later_examples(copy, project)
+    finally:
+        await api.delete_project(copy)
+
+
+async def _run(
+    project: int,
+    operations: list[dict],
+    preview: bool,
+    report: Callable[[int], Awaitable[dict[str, Any]]] | None = None,
+) -> dict[str, Any]:
+    """Apply steps to the project, or to a copy that is deleted afterwards.
+
+    report gets the id of the changed project and returns more to tell about the result.
+    """
     api = client()
     before = await _snapshot(project)
-    known_steps = {e["id"] for e in (await api.history(project))["past"]}
+    old_steps = [e["id"] for e in (await api.history(project))["past"]]
     target = project
     if preview:
         target = await api.clone_project(project, f"refine-mcp preview of {project}")
     try:
         await api.apply(target, operations)
         past = (await api.history(target))["past"]
-        steps = [e["description"] for e in past if e["id"] not in known_steps]
+        steps = [e["description"] for e in past if e["id"] not in old_steps]
         result = {
             "status": "preview only, the project is unchanged" if preview else "applied",
             "steps": steps,
             **_compare(before, await _snapshot(target)),
         }
+        unseen = result.get("examples") == [] and "columns" not in result
+        if unseen and steps and before[2] > SAMPLE_ROWS:
+            try:
+                result["examples"] = (
+                    await _later_examples(project, target)
+                    if preview
+                    else await _examples_after_apply(project, old_steps[-1] if old_steps else 0)
+                )
+            except RefineError:  # the step itself worked, so do not report it as failed
+                result["note"] = f"No change in the first {SAMPLE_ROWS} rows. See 'steps'."
+        if unseen and not result["examples"]:
+            result.setdefault("note", "No cell was changed.")
+        if report:
+            result |= await report(target)
     finally:
         if preview:
             await api.delete_project(target)
-    if not steps or (not result.get("examples") and "rows" not in result):
-        if "columns" not in result:
-            result["note"] = f"No change seen in the first {SAMPLE_ROWS} rows. See 'steps'."
     return _short(result)
 
 
@@ -240,6 +302,18 @@ def _path(path: str) -> Path:
     if not full.is_relative_to(root):
         raise ValueError(f"'{path}' is outside the allowed folder {root} (REFINE_MCP_DIR)")
     return full
+
+
+def _decode(content: bytes, encoding: str, filename: str) -> str:
+    """OpenRefine would replace every letter it cannot read, and say nothing."""
+    try:
+        return content.decode(encoding)
+    except LookupError:
+        raise ValueError(f"Unknown encoding '{encoding}'") from None
+    except UnicodeError:
+        guess = "UTF-16" if content[:2] in (b"\xff\xfe", b"\xfe\xff") else "cp1252"
+        hint = f" Try encoding='{guess}'." if guess.lower() != encoding.lower() else ""
+        raise ValueError(f"'{filename}' is not {encoding} text.{hint}") from None
 
 
 # Projects
@@ -273,7 +347,9 @@ async def create_project(
     separator: Annotated[
         str | None, Field(description="Column separator. Detected when left out.")
     ] = None,
-    encoding: str = "UTF-8",
+    encoding: Annotated[
+        str, Field(description="Of a CSV or TSV file. Files from Excel on Windows are often cp1252")
+    ] = "UTF-8",
     sheet: Annotated[int, Field(ge=1, description="Which sheet of an XLSX file, from 1")] = 1,
 ) -> dict[str, Any]:
     """Create a project from a file or CSV text. Values stay text, so '007' stays '007'."""
@@ -283,7 +359,8 @@ async def create_project(
         file = _path(path)
         filename, content = file.name, file.read_bytes()
     else:
-        filename, content, encoding = "data.csv", (csv_text or "").encode(), "UTF-8"
+        filename, content = "data.csv", (csv_text or "").encode()
+        encoding = "UTF-8"
     if not content.strip():
         raise ValueError("The data is empty")
 
@@ -299,12 +376,14 @@ async def create_project(
             "storeBlankCellsAsNulls": True,
         }
     elif suffix in (".csv", ".tsv", ".txt"):
+        text = _decode(content, encoding, filename)
+        content = text.encode()
         if separator is None:
-            header = content.split(b"\n", 1)[0].decode(encoding, errors="replace")
+            header = text.split("\n", 1)[0]
             separator = max(",;\t|", key=header.count)
         fmt = "text/line-based/*sv"
         options = {
-            "encoding": encoding,
+            "encoding": "UTF-8",
             "separator": separator,
             "headerLines": 1,
             "guessCellValueTypes": False,
@@ -393,22 +472,15 @@ async def value_counts(
     """Count the distinct values in a column, most common first."""
     await _check(project, [column], filters)
     counts: dict[str, int] = {}
-    blank = start = 0
-    engine = ops.engine(filters)
-    columns = await _columns(project)
+    blank = 0
     # Counted here because OpenRefine's own facet gives up above 2000 distinct values.
-    while True:
-        data = await client().rows(project, engine, start, 5000)
-        for row in _table(data, {column: columns[column]}):
-            value = row[column]
-            if value in (None, ""):
-                blank += 1
-            else:
-                key = value if isinstance(value, str) else json.dumps(value)
-                counts[key] = counts.get(key, 0) + 1
-        if data.get("nextPageStart") is None:
-            break
-        start = data["nextPageStart"]
+    async for _, cell in _cells(project, column, filters):
+        value = _value(cell)
+        if value in (None, ""):
+            blank += 1
+        else:
+            key = value if isinstance(value, str) else json.dumps(value)
+            counts[key] = counts.get(key, 0) + 1
     top = sorted(counts.items(), key=lambda c: (-c[1], c[0]))
     return {
         "distinct": len(top),
@@ -478,16 +550,66 @@ async def clean_text(
         CleanAction,
         Field(
             description="trim: outer spaces. collapse_whitespace: runs of spaces to one. "
-            "to_number/to_date/to_text: change type, unparseable cells are left as they are."
+            "to_number/to_date/to_text: change type, unparseable cells are left and reported."
         ),
     ],
+    decimal_comma: Annotated[
+        bool, Field(description="For to_number: read 1 234,50 and 1.234,50 as 1234.5")
+    ] = False,
+    date_order: Annotated[
+        DateOrder | None,
+        Field(
+            description="For to_date: dmy reads 03/04/2026 as 3 April, mdy as 4 March. Needed "
+            "when the dates are ambiguous. Look at the data or ask the user instead of guessing."
+        ),
+    ] = None,
     filters: Filters = None,
     preview: Preview = False,
 ) -> dict[str, Any]:
     """Apply one standard clean-up to every cell in a column."""
+    if decimal_comma and action != "to_number":
+        raise ValueError("decimal_comma is only for to_number")
+    if date_order and action != "to_date":
+        raise ValueError("date_order is only for to_date")
     await _check(project, [column], filters)
-    step = ops.text_transform(column, ops.CLEAN_EXPRESSIONS[action], filters)
-    return await _run(project, [step], preview)
+    if action not in ("to_number", "to_date"):
+        step = ops.text_transform(column, ops.CLEAN_EXPRESSIONS[action], filters)
+        return await _run(project, [step], preview)
+
+    # Remember which rows were chosen, since converting can change what the filters match.
+    cells = [(i, _value(cell)) async for i, cell in _cells(project, column, filters)]
+    chosen = {i for i, _ in cells}
+    if action == "to_date":
+        order = date_order or ops.find_date_order(v for _, v in cells if isinstance(v, str))
+        expression = ops.date_expression(order)
+    elif decimal_comma:
+        expression = ops.decimal_comma_expression()
+    else:
+        expression = ops.CLEAN_EXPRESSIONS[action]
+
+    async def report(changed: int) -> dict[str, Any]:
+        left: list[Any] = []
+        async for i, cell in _cells(changed, column):
+            value = _value(cell)
+            if i not in chosen or value in (None, ""):
+                continue
+            if action == "to_date":
+                converted = (cell or {}).get("t") == "date"
+            else:
+                converted = isinstance(value, int | float) and not isinstance(value, bool)
+            if not converted:
+                left.append(value)
+        if not left:
+            return {}
+        samples = list(dict.fromkeys(map(_cell_text, left)))[:EXAMPLES]
+        result: dict[str, Any] = {"not_converted": {"cells": len(left), "samples": samples}}
+        if action == "to_number" and not decimal_comma and any("," in s for s in samples):
+            result["not_converted"]["hint"] = (
+                "If the comma is a decimal sign, undo this step and use decimal_comma=true"
+            )
+        return result
+
+    return await _run(project, [ops.text_transform(column, expression, filters)], preview, report)
 
 
 @tool(EDIT)
@@ -521,7 +643,14 @@ async def replace_values(
         if value in seen:
             raise ValueError(f"'{value}' is listed twice; each value can only have one replacement")
         seen.add(value)
-    return await _run(project, [ops.replace_values(column, replacements, filters)], preview)
+    present = {_cell_text(_value(cell)) async for _, cell in _cells(project, column, filters)}
+    missing = [v for r in replacements for v in r.from_values if v not in present]
+
+    async def report(_: int) -> dict[str, Any]:
+        return {"values_not_found": missing} if missing else {}
+
+    step = ops.replace_values(column, replacements, filters)
+    return await _run(project, [step], preview, report)
 
 
 @tool(EDIT)

@@ -96,8 +96,10 @@ the city column, and export the result as customers-clean.csv."*
 - **Preview.** Most editing tools take `preview: true`. The step runs on a temporary copy of the
   project, which is then deleted, so the preview shows what really happens. On big projects the copy
   takes time.
-- **Feedback.** Every edit returns what OpenRefine did, with up to five before/after examples from
-  the first 2,000 rows.
+- **Feedback.** Every edit returns what OpenRefine did, with up to five before/after examples.
+- **No silent guesses.** Ambiguous dates such as 03/04/2026 are refused until the order is given, and
+  a file in the wrong encoding is an error instead of broken letters. Cells that could not be
+  converted, and values that were not found, are listed in the answer.
 - **Short answers.** Long cell values are shortened so that they do not fill the model's context.
   `get_rows` can show them in full, or only some columns.
 - **Export.** CSV files keep the separator of the imported file unless you ask for another. CSV and

@@ -79,3 +79,28 @@ def test_recipe_expressions_are_checked_at_any_depth():
     step["engineConfig"]["facets"][0]["expression"] = "jython:return True"
     with pytest.raises(ValueError, match="Only GREL"):
         ops.check_recipe([step])
+
+
+@pytest.mark.parametrize(
+    ("values", "order"),
+    [
+        (["31/12/2026", "05/05/2026"], "dmy"),
+        (["12-31-2026"], "mdy"),
+        (["2026-01-02", "x", "3/4/26", "3 April 2026"], None),
+    ],
+)
+def test_date_order_is_found_when_it_is_certain(values, order):
+    assert ops.find_date_order(values) == order
+
+
+@pytest.mark.parametrize(
+    ("values", "message"),
+    [
+        (["03/04/2026"], "dmy or mdy"),
+        (["03.04.2026", "31.12.2026"], "suggests dmy"),
+        (["31/12/2026", "12/31/2026"], "mixes"),
+    ],
+)
+def test_uncertain_date_order_is_refused(values, message):
+    with pytest.raises(ValueError, match=message):
+        ops.find_date_order(values)

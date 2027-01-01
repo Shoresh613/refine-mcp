@@ -300,3 +300,98 @@ async def test_import_files(refine, tmp_path):
 
 async def test_unknown_project_is_a_readable_error(refine):
     assert "project" in (await refine.fails("get_rows", project=1)).lower()
+
+
+async def make(refine, values):
+    """A project with one column, v."""
+    text = "v\n" + "".join(f'"{v}"\n' for v in values)
+    made = await refine.raw("create_project", name="v", csv_text=text)
+    refine.project = made.structured_content["project"]
+
+
+async def test_ambiguous_dates_need_an_order(refine):
+    await make(refine, ["03/04/2026", "31/12/2026"])
+    message = await refine.fails("clean_text", column="v", action="to_date")
+    assert "'03/04/2026'" in message and "suggests dmy" in message
+    assert (await refine("get_history"))["done"] == []
+    result = await refine("clean_text", column="v", action="to_date", date_order="dmy")
+    assert "not_converted" not in result
+    assert await refine.column("v") == ["2026-04-03T00:00:00Z", "2026-12-31T00:00:00Z"]
+
+
+async def test_only_real_dates_are_converted(refine):
+    good = {
+        "3.4.2026": "2026-03-04T00:00:00Z",
+        "2026-1-2": "2026-01-02T00:00:00Z",
+        "April 3, 2026": "2026-04-03T00:00:00Z",
+        "03/04/2026 10:30": "2026-03-04T10:30:00Z",
+    }
+    # OpenRefine alone reads these as 2 March, July 2028, year 345 and 23:30 UTC.
+    bad = ["02/30/2026", "31/12/2026", "12,345,6", "2026-01-02T23:30:00+02:00"]
+    await make(refine, [*good, *bad])
+    result = await refine("clean_text", column="v", action="to_date", date_order="mdy")
+    assert await refine.column("v") == [*good.values(), *bad]
+    assert result["not_converted"] == {"cells": 4, "samples": bad}
+
+
+async def test_numbers_that_are_not_converted_are_reported(refine):
+    await make(refine, ["1 234,50", "12.5", "n/a", "1.234,5", "-7"])
+    result = await refine("clean_text", column="v", action="to_number", preview=True)
+    assert result["not_converted"]["cells"] == 3
+    assert "decimal_comma" in result["not_converted"]["hint"]
+    result = await refine("clean_text", column="v", action="to_number", decimal_comma=True)
+    assert result["not_converted"] == {"cells": 2, "samples": ["12.5", "n/a"]}
+    assert await refine.column("v") == [1234.5, "12.5", "n/a", 1234.5, -7]
+
+
+async def test_report_covers_only_the_filtered_rows(refine):
+    only = [{"column": "amount", "condition": "contains", "value": "0"}]
+    result = await refine("clean_text", column="amount", action="to_number", filters=only)
+    assert "not_converted" not in result
+
+
+async def test_options_for_another_action_are_refused(refine):
+    for option in ({"decimal_comma": True}, {"date_order": "dmy"}):
+        message = await refine.fails("clean_text", column="city", action="trim", **option)
+        assert "only for" in message
+
+
+async def test_values_to_replace_that_do_not_exist_are_reported(refine):
+    change = [{"from_values": ["goteborg ", "Gotebrg"], "to_value": "Göteborg"}]
+    result = await refine("replace_values", column="city", replacements=change)
+    assert result["values_not_found"] == ["Gotebrg"]
+    assert result["examples"]
+
+
+@pytest.mark.parametrize("preview", [True, False])
+async def test_changes_far_down_are_shown(refine, preview):
+    await make(refine, [*["a"] * 8000, "b "])
+    await refine("replace_text", column="v", find="a", replace_with="c")
+    result = await refine("clean_text", column="v", action="trim", preview=preview)
+    assert result["examples"] == [{"row": 8000, "v": {"before": "b ", "after": "b"}}]
+    assert "note" not in result
+    again = await refine("clean_text", column="v", action="uppercase", preview=True)
+    assert len(again["examples"]) == 5
+    listed = (await refine.raw("list_projects")).structured_content["result"]
+    assert not [p for p in listed if p["name"].startswith("refine-mcp")]
+    assert len((await refine("get_history"))["done"]) == (1 if preview else 2)
+
+
+async def test_change_without_effect_says_so(refine):
+    result = await refine("clean_text", column="tags", action="trim")
+    assert result["note"] == "No cell was changed."
+
+
+async def test_wrong_encoding_is_an_error_that_suggests_another(refine, tmp_path):
+    (tmp_path / "win.csv").write_bytes("namn\nGöteborg – Åsa\n".encode("cp1252"))
+    failed = await refine.raw("create_project", name="w", path="win.csv")
+    assert failed.is_error and "encoding='cp1252'" in failed.content[0].text
+    made = await refine.raw("create_project", name="w", path="win.csv", encoding="cp1252")
+    assert made.structured_content["columns"][0]["samples"] == ["Göteborg – Åsa"]
+    (tmp_path / "u16.csv").write_bytes("a;b\nÅ;1\n".encode("utf-16"))
+    failed = await refine.raw("create_project", name="u", path="u16.csv")
+    assert failed.is_error and "encoding='UTF-16'" in failed.content[0].text
+    made = await refine.raw("create_project", name="u", path="u16.csv", encoding="UTF-16")
+    assert [c["name"] for c in made.structured_content["columns"]] == ["a", "b"]
+    failed = await refine.raw("create_project", name="u", path="u16.csv", encoding="nope")
+    assert failed.is_error and "Unknown encoding" in failed.content[0].text

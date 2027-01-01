@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterable
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -23,6 +24,8 @@ CleanAction = Literal[
     "to_text",
 ]
 
+DateOrder = Literal["dmy", "mdy"]
+
 CLEAN_EXPRESSIONS: dict[str, str] = {
     "trim": "value.trim()",
     "collapse_whitespace": "value.replace(/[\\p{Zs}\\s]+/,' ')",
@@ -30,7 +33,6 @@ CLEAN_EXPRESSIONS: dict[str, str] = {
     "lowercase": "value.toLowercase()",
     "titlecase": "value.toTitlecase()",
     "to_number": "value.toNumber()",
-    "to_date": "value.toDate()",
     "to_text": "value.toString()",
 }
 
@@ -52,6 +54,73 @@ class Replacement(BaseModel):
 
     from_values: list[str] = Field(min_length=1, description="Exact current cell values")
     to_value: str = Field(description="The value to use instead")
+
+
+# Digits with optional thousands groups and a decimal comma, such as 1 234,50 or 1.234,5.
+_DECIMAL_COMMA = r"/\s*[+-]?(?:\d{1,3}(?:[\p{Zs}.]\d{3})+|\d+)(?:,\d+)?\s*/"
+_DAY_MONTH_YEAR = re.compile(r"\s*(\d{1,2})[/.-](\d{1,2})[/.-]\d{4}(?!\d)", re.ASCII)
+
+
+def decimal_comma_expression() -> str:
+    """Anything else, such as 12.5, is left as text: removing its point would make it 125."""
+    return (
+        f"if(isNotNull(value.match({_DECIMAL_COMMA})), "
+        "value.replace(/[\\p{Zs}\\s.]/, '').replace(',', '.').toNumber(), value)"
+    )
+
+
+def find_date_order(values: Iterable[str]) -> DateOrder | None:
+    """Tell 31/12/2026 from 12/31/2026, and refuse to guess about 03/04/2026."""
+    unclear = day_first = month_first = None
+    for value in values:
+        if match := _DAY_MONTH_YEAR.match(value):
+            first, second = int(match[1]), int(match[2])
+            if first > 12:
+                day_first = day_first or value
+            elif second > 12:
+                month_first = month_first or value
+            elif first != second:
+                unclear = unclear or value
+    if day_first and month_first:
+        raise ValueError(
+            f"The column mixes day first ('{day_first}') and month first ('{month_first}'). "
+            "Choose date_order; dates that do not fit it are left as text and reported."
+        )
+    if unclear:
+        clue = ""
+        if day_first or month_first:
+            order = "dmy" if day_first else "mdy"
+            clue = f" '{day_first or month_first}' in the same column suggests {order}."
+        raise ValueError(
+            f"'{unclear}' can be read day first or month first. Choose date_order dmy or mdy.{clue}"
+        )
+    return "dmy" if day_first else "mdy" if month_first else None
+
+
+def date_expression(order: DateOrder | None) -> str:
+    """Convert only real dates.
+
+    OpenRefine's own toDate reads each cell by itself, so one column can get both day first and
+    month first, and it turns 30 February into 2 March. Here every date is written as yyyy-mm-dd
+    first, and must come out of toDate as the same day.
+    Times with an offset such as +02:00 are left alone, because toDate ignores the offset.
+    """
+    iso = r"value.trim().replace(/^(\d{4})[\/.](\d{1,2})[\/.](\d{1,2})(?!\d)/, '$1-$2-$3')"
+    if order:
+        target = "$3-$2-$1" if order == "dmy" else "$3-$1-$2"
+        iso += rf".replace(/^(\d{{1,2}})[\/.-](\d{{1,2}})[\/.-](\d{{4}})(?!\d)/, '{target}')"
+    iso += (
+        r".replace(/^(\d{4})-(\d)(?!\d)/, '$1-0$2').replace(/^(\d{4}-\d\d)-(\d)(?!\d)/, '$1-0$2')"
+    )
+    numeric = r"/\d{4}-\d\d-\d\d(?:[T ](?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?Z?)?/"
+    month_name = r"/\s*(?:\d{1,2}\.? \p{L}{3,}\.?|\p{L}{3,}\.? \d{1,2}),? \d{4}\s*/"
+    return (
+        f"with({iso}, d, if(isNotNull(d.match({numeric})), "
+        "if(d[0,10].toDate().toString('yyyy-MM-dd') == d[0,10], d.toDate(), value), "
+        f"if(isNotNull(value.match({month_name})), "
+        r"if(value.toDate().toString('d yyyy') == value.find(/\d+/).join(' ').replace(/^0/, ''), "
+        "value.toDate(), value), value)))"
+    )
 
 
 def grel_string(text: str) -> str:
