@@ -1,0 +1,32 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.Shoresh613/refine-mcp",
+  "title": "refine-mcp for OpenRefine",
+  "description": "Clean data in OpenRefine with an AI agent, through steps you can preview, inspect and undo",
+  "repository": {
+    "url": "https://github.com/Shoresh613/refine-mcp",
+    "source": "github"
+  },
+  "version": "0.1.1",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "refine-mcp",
+      "version": "0.1.1",
+      "runtimeHint": "uvx",
+      "transport": { "type": "stdio" },
+      "environmentVariables": [
+        {
+          "name": "REFINE_MCP_DIR",
+          "description": "The only folder files are read from and written to. Default: the working directory.",
+          "format": "filepath"
+        },
+        {
+          "name": "OPENREFINE_URL",
+          "description": "Where OpenRefine runs",
+          "default": "http://127.0.0.1:3333"
+        }
+      ]
+    }
+  ]
+}

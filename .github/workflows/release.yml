@@ -15,8 +15,31 @@ jobs:
       - uses: actions/checkout@v7.0.1
       - uses: astral-sh/setup-uv@v10.4.2
       - name: Check that the tag matches the package version
-        run: test "$GITHUB_REF_NAME" = "v$(uv version --short)"
+        run: |
+          version=$(uv version --short)
+          test "$GITHUB_REF_NAME" = "v$version"
+          jq -e --arg v "$version" '[.version, .packages[].version] | all(. == $v)' server.json
       - run: uv sync --locked
       - run: uv run pytest -m "not integration"
       - run: uv build
       - run: uv publish --trusted-publishing always
+  mcp-registry:
+    needs: pypi
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # Proves to the MCP Registry that this is the Shoresh613 account
+    env:
+      PUBLISHER_VERSION: v1.8.69
+      PUBLISHER_SHA256: f750aaa8036cc1073286149f22e1d45a11bbc06b6854b64486d812d24e4217be
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Install mcp-publisher
+        run: |
+          curl -fsSL -o publisher.tgz "https://github.com/modelcontextprotocol/registry/releases/download/$PUBLISHER_VERSION/mcp-publisher_linux_amd64.tar.gz"
+          echo "$PUBLISHER_SHA256  publisher.tgz" | sha256sum -c -
+          tar -xzf publisher.tgz mcp-publisher
+      - name: Wait for the new version on PyPI
+        run: curl -fsS --retry 20 --retry-delay 15 --retry-all-errors -o /dev/null "https://pypi.org/pypi/refine-mcp/$(jq -r .version server.json)/json"
+      - run: ./mcp-publisher login github-oidc
+      - run: ./mcp-publisher publish

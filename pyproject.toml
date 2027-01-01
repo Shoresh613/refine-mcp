@@ -1,6 +1,6 @@
 [project]
 name = "refine-mcp"
-version = "0.1.0"
+version = "0.1.1"
 description = "MCP server that lets AI agents clean data in OpenRefine through typed, previewable and undoable steps"
 readme = "README.md"
 requires-python = ">=3.11"

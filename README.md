@@ -1,5 +1,7 @@
 # refine-mcp
 
+<!-- mcp-name: io.github.Shoresh613/refine-mcp -->
+
 [![CI](https://github.com/Shoresh613/refine-mcp/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Shoresh613/refine-mcp/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/refine-mcp)](https://pypi.org/project/refine-mcp/)
 
