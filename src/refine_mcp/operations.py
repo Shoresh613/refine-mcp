@@ -312,6 +312,12 @@ def split_column(
     }
 
 
+def _unused(name: str, columns: list[str]) -> str:
+    while name in columns:
+        name += "_"
+    return name
+
+
 def split_cells_into_rows(
     columns: list[str], column: str, separator: str, fill_others: bool
 ) -> list[dict[str, Any]]:
@@ -320,9 +326,7 @@ def split_cells_into_rows(
     A temporary first column numbers the original rows. OpenRefine then sees each original row and
     its new rows as one record, so filling down cannot leak values between original rows.
     """
-    key = "refine-mcp row"
-    while key in columns:
-        key += "_"
+    key = _unused("refine-mcp row", columns)
     steps = [
         add_column(column, key, "row.index", 0, None),
         {
@@ -350,5 +354,39 @@ def remove_rows(filters: list[Filter]) -> dict[str, Any]:
     return {"op": "core/row-removal", "engineConfig": engine(filters)}
 
 
-def remove_duplicates(columns: list[str]) -> dict[str, Any]:
-    return {"op": "core/row-duplicate-removal", "engineConfig": engine(), "criteria": columns}
+def remove_duplicates(compared: list[str], columns: list[str]) -> list[dict[str, Any]]:
+    """Remove rows whose values in the compared columns were already seen further up.
+
+    OpenRefine 3.10.1 has an operation for this, but it compares 32-bit hashes and so also removes
+    rows that are different, such as Aa and BB. Here a temporary column gets a SHA-1 of the values.
+    Sorting on it puts equal rows together in their old order, blanking down leaves the key only on
+    the first of them, and a second temporary column brings the old order back.
+    """
+    key = _unused("refine-mcp key", columns)
+    order = _unused("refine-mcp order", columns)
+    values = (f"cells[{grel_string(c)}].value" for c in compared)
+    # An error is unlike everything else. Its row number is a number, and all other parts are text.
+    texts = ", ".join(
+        f"if(isError({v}), row.index, if(isBlank({v}), '', {v}.toString()))" for v in values
+    )
+    digest = f"[{texts}].jsonize().sha1()"
+    # A blank key means duplicate, so never leave one blank by mistake.
+    unique = f"if(isError({digest}), 'row ' + row.index, {digest})"
+    return [
+        add_column(compared[0], key, unique, 0, None),
+        add_column(key, order, "row.index", 0, None),
+        _sort_rows({"column": key, "valueType": "string", "caseSensitive": True}),
+        {"op": "core/blank-down", "engineConfig": engine(), "columnName": key},
+        remove_rows([Filter(column=key, condition="is_blank")]),
+        _sort_rows({"column": order, "valueType": "number"}),
+        remove_column(key),
+        remove_column(order),
+    ]
+
+
+def _sort_rows(criterion: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "op": "core/row-reorder",
+        "mode": "row-based",
+        "sorting": {"criteria": [{**criterion, "reverse": False, "blankPos": 2, "errorPos": 1}]},
+    }

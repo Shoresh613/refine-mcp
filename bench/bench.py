@@ -49,7 +49,8 @@ RAW_TOOL = {
 }
 
 _ONLY = [Filter(column="kind", condition="equals", value="x")]
-# Built by the server's own code, so every example is known to work.
+# Built by the server's own code, so every example is known to work. The exception is removing
+# duplicates: the server no longer uses this operation, but the published runs had it.
 EXAMPLES = [
     ops.text_transform("name", "value.trim()"),
     ops.replace_text("name", "a", "b", regex=False, filters=_ONLY),
@@ -58,7 +59,11 @@ EXAMPLES = [
     ops.rename_column("name 1", "first"),
     *ops.split_cells_into_rows(["id", "name"], "name", "|", fill_others=True),
     ops.remove_rows(_ONLY),
-    ops.remove_duplicates(["name"]),
+    {
+        "op": "core/row-duplicate-removal",
+        "engineConfig": ops.engine(),
+        "criteria": ["name"],
+    },
 ]
 VARIANTS = ("typed", "raw", "raw+docs")
 

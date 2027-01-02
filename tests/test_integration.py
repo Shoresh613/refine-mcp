@@ -4,6 +4,7 @@ import csv
 
 import pytest
 
+from refine_mcp import operations as ops
 from refine_mcp import server
 
 pytestmark = [pytest.mark.integration, pytest.mark.anyio]
@@ -420,3 +421,88 @@ async def test_working_with_converted_dates_gives_no_warning(refine):
     replayed = await refine("apply_recipe", operations=recipe)
     assert "warning" not in replayed
     assert await refine.column("year") == [2026]
+
+
+async def test_removed_duplicates_are_shown_with_the_row_that_was_kept(refine):
+    text = "mail,phone\na@x,1\nb@x,2\na@x,\nb@x,2\na@x,9\n"
+    made = await refine.raw("create_project", name="dup", csv_text=text)
+    refine.project = made.structured_content["project"]
+    expected = [
+        {
+            "removed": {"row": 2, "mail": "a@x", "phone": None},
+            "kept_row": 0,
+            "kept_has_instead": {"phone": "1"},
+        },
+        {"removed": {"row": 3, "mail": "b@x", "phone": "2"}, "kept_row": 1},
+        {
+            "removed": {"row": 4, "mail": "a@x", "phone": "9"},
+            "kept_row": 0,
+            "kept_has_instead": {"phone": "1"},
+        },
+    ]
+    for preview in (True, False):
+        result = await refine("remove_duplicate_rows", columns=["mail"], preview=preview)
+        assert result["rows"] == {"before": 5, "after": 2}
+        assert result["removed_rows"] == expected
+    again = await refine("remove_duplicate_rows", columns=["mail"])
+    assert "removed_rows" not in again
+
+
+async def test_duplicates_on_blank_and_number_cells_are_matched(refine):
+    await make(refine, ["1", "x", "01", "x", "1.0"])
+    await refine("add_column", new_column="empty", based_on="v", expression="null")
+    only = [{"column": "v", "condition": "equals", "value": "x", "negate": True}]
+    await refine("clean_text", column="v", action="to_number", filters=only)
+    removed = (await refine("remove_duplicate_rows"))["removed_rows"]
+    assert all("kept_row" in r for r in removed)
+    assert 3 in [r["removed"]["row"] for r in removed]
+
+
+@pytest.mark.parametrize("preview", [True, False])
+async def test_removed_duplicates_far_down_are_shown(refine, preview):
+    await make(refine, [*range(8000), 7000, 3])
+    result = await refine("remove_duplicate_rows", preview=preview)
+    assert result["removed_rows"] == [
+        {"removed": {"row": 8000, "v": "7000"}, "kept_row": 7000},
+        {"removed": {"row": 8001, "v": "3"}, "kept_row": 3},
+    ]
+    assert (await refine("get_rows"))["total"] == (8002 if preview else 8000)
+    listed = (await refine.raw("list_projects")).structured_content["result"]
+    assert not [p for p in listed if p["name"].startswith("refine-mcp")]
+
+
+async def test_different_rows_with_the_same_hash_are_kept(refine):
+    """OpenRefine's own operation treats these as duplicates, since Java gives them one hash."""
+    await make(refine, ["AaAa", "BBBB", "AaBB", "AaAa"])
+    result = await refine("remove_duplicate_rows")
+    assert result["removed_rows"] == [{"removed": {"row": 3, "v": "AaAa"}, "kept_row": 0}]
+    assert await refine.column("v") == ["AaAa", "BBBB", "AaBB"]
+
+
+async def test_duplicates_can_be_removed_again_undone_and_replayed(refine):
+    text = 'refine-mcp key,b"]\nx,1\ny,1\nx,2\nx,1\n'
+    made = await refine.raw("create_project", name="k", csv_text=text)
+    refine.project = made.structured_content["project"]
+    before = await refine("get_rows")
+    first = await refine("remove_duplicate_rows")
+    assert first["rows"] == {"before": 4, "after": 3}
+    second = await refine("remove_duplicate_rows", columns=["refine-mcp key"])
+    assert [r["kept_row"] for r in second["removed_rows"]] == [0]
+    after = await refine("get_rows")
+    recipe = (await refine("export_recipe"))["operations"]
+    assert first["to_undo"] == f"undo with steps={len(first['steps'])}"
+    await refine("undo", steps=len(first["steps"]) + len(second["steps"]))
+    assert await refine("get_rows") == before
+    await refine("apply_recipe", operations=recipe)
+    assert await refine("get_rows") == after
+
+
+async def test_rows_with_error_cells_are_not_taken_for_duplicates(refine):
+    await make(refine, ["a", "b", "b"])
+    step = ops.text_transform(
+        "v", "if(value == 'b', value.toDate(), value)", on_error="store-error"
+    )
+    await server.client().apply(refine.project, [step])
+    assert isinstance((await refine.column("v"))[1], dict)
+    result = await refine("remove_duplicate_rows")
+    assert "rows" not in result and len(await refine.column("v")) == 3

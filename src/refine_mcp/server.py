@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import functools
 import io
@@ -238,15 +239,58 @@ async def _later_examples(old: int, new: int) -> list[dict]:
     return examples[:EXAMPLES]
 
 
-async def _examples_after_apply(project: int, last_step: int) -> list[dict]:
-    """The project itself is already changed, so compare it with a copy that is rolled back."""
+@contextlib.asynccontextmanager
+async def _rolled_back(project: int, last_step: int) -> AsyncIterator[int]:
+    """A temporary copy of a project as it was after last_step, to compare the project with."""
     api = client()
     copy = await api.clone_project(project, f"refine-mcp comparison of {project}")
     try:
         await api.go_to(copy, last_step)
-        return await _later_examples(copy, project)
+        yield copy
     finally:
         await api.delete_project(copy)
+
+
+async def _all_rows(project: int) -> AsyncIterator[dict[str, Any]]:
+    columns, start = await _columns(project), 0
+    while start is not None:
+        data = await client().rows(project, start=start, limit=PAGE)
+        for row in _table(data, columns):
+            yield row
+        start = data.get("nextPageStart")
+
+
+async def _listed(rows: list[dict[str, Any]]) -> AsyncIterator[dict[str, Any]]:
+    for row in rows:
+        yield row
+
+
+async def _removed_duplicates(
+    old: AsyncIterator[dict], new: AsyncIterator[dict], columns: list[str]
+) -> list[dict[str, Any]]:
+    """Find rows of old that are missing in new, and the earlier row each was a duplicate of.
+
+    The rows left are in the same order, so a row that is not the next one in new was removed.
+    """
+    found: list[dict[str, Any]] = []
+    kept: dict[str, dict[str, Any]] = {}
+    following = await anext(new, None)
+    async for row in old:
+        values = {c: v for c, v in row.items() if c != "row"}
+        key = json.dumps([_cell_text(row[c]) for c in columns])
+        if following and values == {c: v for c, v in following.items() if c != "row"}:
+            kept[key] = row
+            following = await anext(new, None)
+            continue
+        example: dict[str, Any] = {"removed": row}
+        if original := kept.get(key):
+            example["kept_row"] = original["row"]
+            if differs := {c: original[c] for c, v in values.items() if original[c] != v}:
+                example["kept_has_instead"] = differs
+        found.append(example)
+        if len(found) == EXAMPLES:
+            break
+    return found
 
 
 async def _run(
@@ -274,14 +318,16 @@ async def _run(
             "steps": steps,
             **_compare(before, await _snapshot(target)),
         }
+        if len(steps) > 1 and not preview:
+            result["to_undo"] = f"undo with steps={len(steps)}"
         unseen = result.get("examples") == [] and "columns" not in result
         if unseen and steps and before[2] > SAMPLE_ROWS:
             try:
-                result["examples"] = (
-                    await _later_examples(project, target)
-                    if preview
-                    else await _examples_after_apply(project, old_steps[-1] if old_steps else 0)
-                )
+                if preview:
+                    result["examples"] = await _later_examples(project, target)
+                else:
+                    async with _rolled_back(project, old_steps[-1] if old_steps else 0) as old:
+                        result["examples"] = await _later_examples(old, project)
             except RefineError:  # the step itself worked, so do not report it as failed
                 result["note"] = f"No change in the first {SAMPLE_ROWS} rows. See 'steps'."
         if unseen and not result["examples"]:
@@ -816,9 +862,38 @@ async def remove_duplicate_rows(
     ] = None,
     preview: Preview = False,
 ) -> dict[str, Any]:
-    """Remove duplicate rows and keep the first of each. Clean the values first."""
+    """Remove duplicate rows and keep the first of each. Clean the values first.
+
+    Shows up to five removed rows and what the kept row has instead, with row numbers from before.
+    """
     known = await _check(project, columns or [])
-    result = await _run(project, [ops.remove_duplicates(columns or list(known))], preview)
+    compared = columns or list(known)
+    _, old_rows, old_total = await _snapshot(project)
+    past = (await client().history(project))["past"]
+
+    async def report(changed: int) -> dict[str, Any]:
+        _, new_rows, new_total = await _snapshot(changed)
+        wanted = min(EXAMPLES, old_total - new_total)
+        if not wanted:
+            return {}
+        found = await _removed_duplicates(_listed(old_rows), _listed(new_rows), compared)
+        if len(found) < wanted:  # the rest are further down than the sampled rows
+            try:
+                if preview:
+                    found = await _removed_duplicates(
+                        _all_rows(project), _all_rows(changed), compared
+                    )
+                else:
+                    async with _rolled_back(project, past[-1]["id"] if past else 0) as old:
+                        found = await _removed_duplicates(
+                            _all_rows(old), _all_rows(project), compared
+                        )
+            except RefineError:  # the rows are removed, so do not report the step as failed
+                pass
+        return {"removed_rows": found}
+
+    result = await _run(project, ops.remove_duplicates(compared, list(known)), preview, report)
+    result.pop("first_rows_now", None)
     if "rows" not in result and not columns:
         result["note"] = (
             "No rows are identical in every column. To compare only some columns, such as all but "

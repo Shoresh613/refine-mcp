@@ -13,7 +13,7 @@ an agent to work: you can open the project in your browser, see exactly what was
 back. This server gives the agent specific tools such as `replace_values` and `split_column`, so it
 does not have to write OpenRefine's operation JSON itself.
 
-![A customer list before and after cleaning. Seven rows with stray spaces, different spellings of Göteborg and Malmö, and duplicates become five clean rows with separate city and country columns. Below, the seven steps OpenRefine recorded.](https://raw.githubusercontent.com/Shoresh613/refine-mcp/main/docs/demo.png)
+![A customer list before and after cleaning. Seven rows with stray spaces, different spellings of Göteborg and Malmö, and duplicates become five clean rows with separate city and country columns. Below, the steps OpenRefine recorded for each tool.](https://raw.githubusercontent.com/Shoresh613/refine-mcp/main/docs/demo.png)
 
 *A small made-up file, cleaned with five calls to this server's editing tools. The dots mark stray
 spaces. The step descriptions are OpenRefine's own.*
@@ -97,6 +97,9 @@ the city column, and export the result as customers-clean.csv."*
   project, which is then deleted, so the preview shows what really happens. On big projects the copy
   takes time.
 - **Feedback.** Every edit returns what OpenRefine did, with up to five before/after examples.
+  `remove_duplicate_rows` shows removed rows, and what the kept row has instead.
+- **Exact duplicates.** OpenRefine 3.10.1's own duplicate removal compares hashes, so it can also
+  remove rows that are different, such as `Aa` and `BB`. This server compares the values.
 - **No silent guesses.** Ambiguous dates such as 03/04/2026 are refused until the order is given, and
   a file in the wrong encoding is an error instead of broken letters. Cells that could not be
   converted, and values that were not found, are listed in the answer.
